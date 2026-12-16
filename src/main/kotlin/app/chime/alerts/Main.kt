@@ -24,6 +24,8 @@ import android.os.Bundle
 import android.os.PersistableBundle
 import android.provider.Settings
 import android.provider.Telephony
+import android.service.notification.NotificationListenerService
+import android.service.notification.StatusBarNotification
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
@@ -46,14 +48,14 @@ val NAVY = 0xFF10233F.toInt()
 val YELLOW = 0xFFF2B705.toInt()
 
 // Sends the SMS text to the Chime hook link. Returns the HTTP status and the server's reply, or -1 if it failed.
-fun postToChime(link: String, message: String): Pair<Int, String> = try {
+fun postToChime(link: String, message: String, source: String = "sms"): Pair<Int, String> = try {
     val c = URL(link).openConnection() as HttpURLConnection
     c.requestMethod = "POST"
     c.doOutput = true
     c.connectTimeout = 60000
     c.readTimeout = 60000
     c.setRequestProperty("Content-Type", "application/json")
-    c.outputStream.use { it.write(JSONObject().put("message", message).toString().toByteArray()) }
+    c.outputStream.use { it.write(JSONObject().put("message", message).put("source", source).toString().toByteArray()) }
     val code = c.responseCode
     val txt = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.readText() ?: ""
     c.disconnect()
@@ -98,13 +100,42 @@ class SmsReceiver : BroadcastReceiver() {
     }
 }
 
+// Reads payment notifications from apps that send no bank SMS (for example a prepaid card app).
+class PayListener : NotificationListenerService() {
+    override fun onNotificationPosted(sbn: StatusBarNotification) {
+        if (sbn.packageName == packageName) return
+        val sp = getSharedPreferences("chime", MODE_PRIVATE)
+        val hook = sp.getString("hook", "") ?: ""
+        if (!hook.startsWith("https://")) return
+        val e = sbn.notification.extras
+        val text = listOfNotNull(e.getCharSequence(Notification.EXTRA_TITLE), e.getCharSequence(Notification.EXTRA_TEXT), e.getCharSequence(Notification.EXTRA_BIG_TEXT))
+            .joinToString(" ").trim()
+        val ic = RegexOption.IGNORE_CASE
+        // Only notifications that say money was credited or received, with an amount, are sent. Everything else is ignored.
+        if (!Regex("credited|received", ic).containsMatchIn(text)) return
+        if (!Regex("(₹|rs\\.?|inr)\\s*[\\d,]+", ic).containsMatchIn(text)) return
+        val mine = (sp.getString("acct", "") ?: "").split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        val seen = acct4(text)
+        if (mine.isNotEmpty() && seen != null && mine.none { it.endsWith(seen) || seen.endsWith(it) }) return
+        val extras = PersistableBundle().apply { putString("m", text); putString("s", "notification") }
+        val job = JobInfo.Builder((System.nanoTime() % 100000).toInt(), ComponentName(this, PostJob::class.java))
+            .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+            .setBackoffCriteria(30000, JobInfo.BACKOFF_POLICY_LINEAR)
+            .setExtras(extras)
+            .build()
+        (getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler).schedule(job)
+    }
+}
+
 class PostJob : JobService() {
     override fun onStartJob(p: JobParameters): Boolean {
         val hook = getSharedPreferences("chime", MODE_PRIVATE).getString("hook", "") ?: ""
         val msg = p.extras.getString("m") ?: ""
+        val src = p.extras.getString("s") ?: "sms"
         Thread {
-            val (code, body) = postToChime(hook, msg)
-            if (code in 200..299) {
+            val (code, body) = postToChime(hook, msg, src)
+            // A payment app's own notification already told you, so only SMS payments get a Chime notification.
+            if (code in 200..299 && src == "sms") {
                 try {
                     val j = JSONObject(body)
                     if (j.optBoolean("ok")) notifyPayment(this, "Payment received", "₹" + j.optDouble("amt").toLong() + " from " + j.optString("name"))
@@ -125,6 +156,7 @@ class MainActivity : Activity() {
     private lateinit var status: TextView
     private lateinit var info: TextView
     private lateinit var permBtn: Button
+    private lateinit var notifStatus: TextView
     private lateinit var settingsBtn: Button
     private var chooser: ValueCallback<Array<Uri>>? = null
     private val smsOk get() = checkSelfPermission(Manifest.permission.RECEIVE_SMS) == PackageManager.PERMISSION_GRANTED
@@ -140,6 +172,8 @@ class MainActivity : Activity() {
         status.text = if (smsOk) "SMS access is on. Chime forwards credit alerts only."
         else "SMS access is off. Chime can't see your payments until you allow it."
         permBtn.visibility = if (smsOk) View.GONE else View.VISIBLE
+        val on = (Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: "").contains(packageName)
+        notifStatus.text = if (on) "Notification access is on. Chime reads payment notifications." else "Notification access is off."
     }
 
     private fun showPanel(show: Boolean) {
@@ -243,6 +277,9 @@ class MainActivity : Activity() {
         val saveLinks = Button(this).apply { text = "Save links" }
         status = TextView(this).apply { setPadding(0, dp(4), 0, dp(8)); setTextColor(NAVY) }
         permBtn = Button(this).apply { text = "Allow SMS access" }
+        notifStatus = TextView(this).apply { setPadding(0, dp(4), 0, dp(8)); setTextColor(NAVY) }
+        val notifBtn = Button(this).apply { text = "Allow notification access" }
+        style(notifBtn, 0xFFDDE3EC.toInt(), NAVY)
         style(create, NAVY, 0xFFFFFFFF.toInt()); style(saveLinks, 0xFFDDE3EC.toInt(), NAVY); style(permBtn, YELLOW, NAVY)
 
         panel.addView(label("Get an alert the moment a supporter pays you", 22f, true))
@@ -255,6 +292,9 @@ class MainActivity : Activity() {
         panel.addView(hook); panel.addView(dash); panel.addView(saveLinks)
         panel.addView(label("2. Allow SMS", 17f, true))
         panel.addView(status); panel.addView(permBtn)
+        panel.addView(label("3. Payment app notifications (optional)", 17f, true))
+        panel.addView(label("Some payment apps, like a prepaid card app, send only a notification and no SMS. Allow notification access so Chime can read them. Only notifications that say money was credited or received, with an amount, are sent. Everything else is ignored."))
+        panel.addView(notifStatus); panel.addView(notifBtn)
         scroll = ScrollView(this).apply { addView(panel); setBackgroundColor(0xFFEEF2F7.toInt()) }
 
         web = WebView(this)
@@ -296,6 +336,7 @@ class MainActivity : Activity() {
             info.text = ""; openDashboard(); refresh(); askSms()
         }
         permBtn.setOnClickListener { askSms() }
+        notifBtn.setOnClickListener { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
         settingsBtn.setOnClickListener { showPanel(scroll.visibility != View.VISIBLE) }
         browser.setOnClickListener {
             val d = sp.getString("dash", "") ?: ""

@@ -23,6 +23,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
 import android.provider.Settings
+import android.text.InputType
 import android.provider.Telephony
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
@@ -102,28 +103,38 @@ class SmsReceiver : BroadcastReceiver() {
 
 // Reads payment notifications from apps that send no bank SMS (for example a prepaid card app).
 class PayListener : NotificationListenerService() {
+    // Keeps a count and the last reason only (never the notification text), so the settings screen can show whether this is working.
+    private fun note(sp: SharedPreferences, pkg: String, reason: String) {
+        sp.edit().putInt("n_seen", sp.getInt("n_seen", 0) + 1).putString("n_last", "$pkg: $reason").apply()
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         if (sbn.packageName == packageName) return
         val sp = getSharedPreferences("chime", MODE_PRIVATE)
+        val pkg = sbn.packageName
         val hook = sp.getString("hook", "") ?: ""
-        if (!hook.startsWith("https://")) return
+        if (!hook.startsWith("https://")) { note(sp, pkg, "ignored, no dashboard set up"); return }
         val e = sbn.notification.extras
         val text = listOfNotNull(e.getCharSequence(Notification.EXTRA_TITLE), e.getCharSequence(Notification.EXTRA_TEXT), e.getCharSequence(Notification.EXTRA_BIG_TEXT))
             .joinToString(" ").trim()
         val ic = RegexOption.IGNORE_CASE
-        // Only notifications that say money was credited or received, with an amount, are sent. Everything else is ignored.
-        if (!Regex("credited|received", ic).containsMatchIn(text)) return
-        if (!Regex("(₹|rs\\.?|inr)\\s*[\\d,]+", ic).containsMatchIn(text)) return
+        if (!Regex("(₹|rs\\.?|inr)\\s*[\\d,]+", ic).containsMatchIn(text)) { note(sp, pkg, "ignored, no amount"); return }
+        if (Regex("debited|paid to|sent to|you paid|withdrawn|failed|declined|requested|refund", ic).containsMatchIn(text)) { note(sp, pkg, "ignored, looks like money going out"); return }
+        val credit = Regex("credited|received|deposited|paid you|sent you|added to (your )?(wallet|account|balance|card)|money in", ic)
+        if (!credit.containsMatchIn(text)) { note(sp, pkg, "ignored, no payment word"); return }
         val mine = (sp.getString("acct", "") ?: "").split(",").map { it.trim() }.filter { it.isNotEmpty() }
         val seen = acct4(text)
-        if (mine.isNotEmpty() && seen != null && mine.none { it.endsWith(seen) || seen.endsWith(it) }) return
-        val extras = PersistableBundle().apply { putString("m", text); putString("s", "notification") }
+        if (mine.isNotEmpty() && seen != null && mine.none { it.endsWith(seen) || seen.endsWith(it) }) { note(sp, pkg, "ignored, other account"); return }
+        // The server looks for the word "credited" or "received", so add one if the app used different words.
+        val msg = if (Regex("credited|received", ic).containsMatchIn(text)) text else "$text received"
+        val extras = PersistableBundle().apply { putString("m", msg); putString("s", "notification") }
         val job = JobInfo.Builder((System.nanoTime() % 100000).toInt(), ComponentName(this, PostJob::class.java))
             .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
             .setBackoffCriteria(30000, JobInfo.BACKOFF_POLICY_LINEAR)
             .setExtras(extras)
             .build()
         (getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler).schedule(job)
+        note(sp, pkg, "sent to Chime")
     }
 }
 
@@ -173,7 +184,9 @@ class MainActivity : Activity() {
         else "SMS access is off. Chime can't see your payments until you allow it."
         permBtn.visibility = if (smsOk) View.GONE else View.VISIBLE
         val on = (Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: "").contains(packageName)
-        notifStatus.text = if (on) "Notification access is on. Chime reads payment notifications." else "Notification access is off."
+        val seenN = sp.getInt("n_seen", 0)
+        notifStatus.text = (if (on) "Notification access is on. Chime reads payment notifications." else "Notification access is off. Tap the button below and switch Chime on.") +
+            "\nNotifications seen so far: $seenN" + (if (seenN > 0) "\nLast one: " + (sp.getString("n_last", "") ?: "") else if (on) "\nNothing yet. If this stays at 0, switch Chime off and on again in the access list." else "")
     }
 
     private fun showPanel(show: Boolean) {
@@ -209,7 +222,7 @@ class MainActivity : Activity() {
         val view = (sp.getString("dash", "") ?: "").trimEnd('/').substringAfterLast('/')
         val base = (sp.getString("dash", "") ?: "").substringBefore("/c/")
         val list = (sp.getString("acct", "") ?: "").split(",").filter { it.isNotEmpty() }
-        if (view.isEmpty() || !base.startsWith("https://")) return
+        if (list.isEmpty() || view.isEmpty() || !base.startsWith("https://")) return
         Thread {
             try {
                 val c = URL("$base/api/accounts/$view").openConnection() as HttpURLConnection
@@ -222,26 +235,27 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun setupNetwork(server: String, name: String) {
-        info.text = "Creating your dashboard. The free server can take up to a minute to wake up…"
+    // Signs up or logs in, then saves the dashboard and hook links the server returns.
+    private fun auth(server: String, path: String, body: JSONObject) {
+        info.text = "Please wait. The free server can take up to a minute to wake up…"
         Thread {
             try {
                 val base = server.trim().trimEnd('/')
-                val c = URL("$base/api/creators").openConnection() as HttpURLConnection
+                val c = URL("$base$path").openConnection() as HttpURLConnection
                 c.requestMethod = "POST"; c.doOutput = true
                 c.connectTimeout = 60000; c.readTimeout = 60000
                 c.setRequestProperty("Content-Type", "application/json")
-                c.outputStream.use { it.write(JSONObject().put("name", name).toString().toByteArray()) }
-                if (c.responseCode != 201) throw Exception("The server said " + c.responseCode)
-                val view = JSONObject(c.inputStream.bufferedReader().readText()).getString("view")
-                val m = URL("$base/api/me/$view").openConnection() as HttpURLConnection
-                m.connectTimeout = 60000; m.readTimeout = 60000
-                val key = JSONObject(m.inputStream.bufferedReader().readText()).getString("key")
-                sp.edit().putString("server", base).putString("hook", "$base/hook/$key").putString("dash", "$base/c/$view").apply()
+                c.outputStream.use { it.write(body.toString().toByteArray()) }
+                val code = c.responseCode
+                val txt = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.readText() ?: ""
+                if (code !in 200..299) throw Exception(try { JSONObject(txt).getString("error") } catch (e: Exception) { "The server said $code" })
+                val j = JSONObject(txt)
+                if (!j.has("key")) throw Exception(j.optString("message", "Check your email, then log in."))
+                sp.edit().putString("server", base).putString("hook", "$base/hook/" + j.getString("key")).putString("dash", "$base/c/" + j.getString("view")).apply()
                 pushAccounts()
                 runOnUiThread { info.text = ""; openDashboard(); refresh(); askSms() }
             } catch (e: Exception) {
-                runOnUiThread { info.text = "Could not set up: " + (e.message ?: "no connection") + ". Check the server address and your internet." }
+                runOnUiThread { info.text = e.message ?: "Could not connect. Check the server address and your internet." }
             }
         }.start()
     }
@@ -268,9 +282,12 @@ class MainActivity : Activity() {
             if (bold) setTypeface(null, Typeface.BOLD)
         }
         val server = EditText(this).apply { hint = "Server address"; setText(sp.getString("server", "https://forcreators-1xf6.onrender.com")); setSingleLine() }
-        val name = EditText(this).apply { hint = "Your name or channel"; setSingleLine() }
+        val name = EditText(this).apply { hint = "Your name or channel (new accounts only)"; setSingleLine() }
+        val email = EditText(this).apply { hint = "Email"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS }
+        val pass = EditText(this).apply { hint = "Password (8 or more characters)"; inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD }
+        val login = Button(this).apply { text = "Log in" }
         val acct = EditText(this).apply { hint = "Last 4 digits, e.g. 1234"; setText(sp.getString("acct", "")); setSingleLine() }
-        val create = Button(this).apply { text = "Create my dashboard" }
+        val create = Button(this).apply { text = "Create account" }
         info = TextView(this).apply { setPadding(0, dp(8), 0, 0); setTextColor(NAVY) }
         val hook = EditText(this).apply { hint = "Private hook link (has /hook/ in it)"; setText(sp.getString("hook", "")); setSingleLine() }
         val dash = EditText(this).apply { hint = "Dashboard link (has /c/ in it)"; setText(sp.getString("dash", "")); setSingleLine() }
@@ -280,14 +297,14 @@ class MainActivity : Activity() {
         notifStatus = TextView(this).apply { setPadding(0, dp(4), 0, dp(8)); setTextColor(NAVY) }
         val notifBtn = Button(this).apply { text = "Allow notification access" }
         style(notifBtn, 0xFFDDE3EC.toInt(), NAVY)
-        style(create, NAVY, 0xFFFFFFFF.toInt()); style(saveLinks, 0xFFDDE3EC.toInt(), NAVY); style(permBtn, YELLOW, NAVY)
+        style(create, NAVY, 0xFFFFFFFF.toInt()); style(login, 0xFFDDE3EC.toInt(), NAVY); style(saveLinks, 0xFFDDE3EC.toInt(), NAVY); style(permBtn, YELLOW, NAVY)
 
         panel.addView(label("Get an alert the moment a supporter pays you", 22f, true))
         panel.addView(label("Chime reads your bank’s “credited” text messages and shows each one on your dashboard and your stream."))
         panel.addView(label("1. Set up", 17f, true))
-        panel.addView(server); panel.addView(name)
+        panel.addView(server); panel.addView(name); panel.addView(email); panel.addView(pass)
         panel.addView(label("Account that receives your payments (last 4 digits). Credits to any other account are ignored. Separate several with commas."))
-        panel.addView(acct); panel.addView(create); panel.addView(info)
+        panel.addView(acct); panel.addView(create); panel.addView(login); panel.addView(info)
         panel.addView(label("Already have a dashboard? Paste its links instead."))
         panel.addView(hook); panel.addView(dash); panel.addView(saveLinks)
         panel.addView(label("2. Allow SMS", 17f, true))
@@ -318,13 +335,19 @@ class MainActivity : Activity() {
         root.addView(web, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         setContentView(root)
 
-        create.setOnClickListener {
-            val s = server.text.toString().trim(); val n = name.text.toString().trim()
-            if (!s.startsWith("https://")) { info.text = "The server address must start with https://"; return@setOnClickListener }
-            if (n.isEmpty()) { info.text = "Enter your name or channel."; return@setOnClickListener }
+        fun go(path: String, signup: Boolean) {
+            val sv = server.text.toString().trim(); val n = name.text.toString().trim()
+            val em = email.text.toString().trim(); val pw = pass.text.toString()
+            if (!sv.startsWith("https://")) { info.text = "The server address must start with https://"; return }
+            if (em.isEmpty() || pw.isEmpty()) { info.text = "Enter your email and password."; return }
+            if (signup && n.isEmpty()) { info.text = "Enter your name or channel."; return }
             sp.edit().putString("acct", digits(acct.text.toString()).joinToString(",")).apply()
-            setupNetwork(s, n)
+            val body = JSONObject().put("email", em).put("password", pw)
+            if (signup) body.put("name", n)
+            auth(sv, path, body)
         }
+        create.setOnClickListener { go("/api/signup", true) }
+        login.setOnClickListener { go("/api/login", false) }
         saveLinks.setOnClickListener {
             val h = hook.text.toString().trim(); val d = dash.text.toString().trim()
             if (!h.startsWith("https://") || !h.contains("/hook/") || !d.startsWith("https://")) {

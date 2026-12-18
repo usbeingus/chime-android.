@@ -83,89 +83,104 @@ fun notifyPayment(ctx: Context, title: String, text: String) {
     nm.notify((System.nanoTime() % 100000).toInt(), b.setSmallIcon(R.drawable.icon).setContentTitle(title).setContentText(text).setAutoCancel(true).build())
 }
 
-class SmsReceiver : BroadcastReceiver() {
-    override fun onReceive(ctx: Context, intent: Intent) {
-        if (intent.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
-        val sp = ctx.getSharedPreferences("chime", Context.MODE_PRIVATE)
-        val hook = sp.getString("hook", "") ?: ""
-        if (!hook.startsWith("https://")) { noteSms(sp, "ignored, no dashboard set up"); return }
-        val text = Telephony.Sms.Intents.getMessagesFromIntent(intent).joinToString("") { it.messageBody ?: "" }
-        // Only credit alerts leave the phone. OTPs and personal texts are never sent.
-        if (!text.contains("credited", ignoreCase = true)) { noteSms(sp, "ignored, no word \"credited\""); return }
-        // If you named your receiving account, credits to another account stay on the phone too.
-        val mine = (sp.getString("acct", "") ?: "").split(",").map { it.trim() }.filter { it.isNotEmpty() }
-        val seen = acct4(text)
-        if (mine.isNotEmpty() && seen != null && mine.none { it.endsWith(seen) || seen.endsWith(it) }) { noteSms(sp, "ignored, other account"); return }
-        val extras = PersistableBundle().apply { putString("m", text) }
-        val jb = JobInfo.Builder((System.nanoTime() % 100000).toInt(), ComponentName(ctx, PostJob::class.java))
+// Saves the last error so the settings screen can show it instead of the app crashing.
+fun fail(sp: SharedPreferences, e: Throwable) {
+    try { sp.edit().putString("err", e.toString().take(200)).apply() } catch (x: Throwable) { }
+}
+
+// Asks Android to send the payment to the server. Runs right away when the phone allows it, and retries if the server is asleep.
+fun scheduleSend(ctx: Context, extras: PersistableBundle) {
+    val sched = ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler
+    val id = (System.nanoTime() % 100000).toInt()
+    fun build(fast: Boolean): JobInfo {
+        val b = JobInfo.Builder(id, ComponentName(ctx, PostJob::class.java))
             .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
             .setBackoffCriteria(30000, JobInfo.BACKOFF_POLICY_LINEAR)
             .setExtras(extras)
-        // Expedited jobs run right away instead of waiting for the phone's battery saver.
-        if (Build.VERSION.SDK_INT >= 30) jb.setExpedited(true)
-        val job = jb.build()
-        (ctx.getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler).schedule(job)
-        noteSms(sp, "sent to Chime")
+        if (fast && Build.VERSION.SDK_INT >= 30) b.setExpedited(true)
+        return b.build()
+    }
+    try { sched.schedule(build(true)) } catch (e: Throwable) { sched.schedule(build(false)) }
+}
+
+class SmsReceiver : BroadcastReceiver() {
+    override fun onReceive(ctx: Context, intent: Intent) {
+        val sp = ctx.getSharedPreferences("chime", Context.MODE_PRIVATE)
+        try {
+            if (intent.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
+            val hook = sp.getString("hook", "") ?: ""
+            if (!hook.startsWith("https://")) { noteSms(sp, "ignored, no dashboard set up"); return }
+            val text = Telephony.Sms.Intents.getMessagesFromIntent(intent).joinToString("") { it.messageBody ?: "" }
+            // Only credit alerts leave the phone. OTPs and personal texts are never sent.
+            if (!text.contains("credited", ignoreCase = true)) { noteSms(sp, "ignored, no word credited"); return }
+            // If you named your receiving account, credits to another account stay on the phone too.
+            val mine = (sp.getString("acct", "") ?: "").split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            val seen = acct4(text)
+            if (mine.isNotEmpty() && seen != null && mine.none { it.endsWith(seen) || seen.endsWith(it) }) { noteSms(sp, "ignored, other account"); return }
+            scheduleSend(ctx, PersistableBundle().apply { putString("m", text) })
+            noteSms(sp, "sent to Chime")
+        } catch (e: Throwable) { fail(sp, e) }
     }
 }
 
 // Reads payment notifications from apps that send no bank SMS (for example a prepaid card app).
 class PayListener : NotificationListenerService() {
-    // Keeps a count and the last reason only (never the notification text), so the settings screen can show whether this is working.
+    // Keeps a count and the last reason only (never the notification text).
     private fun note(sp: SharedPreferences, pkg: String, reason: String) {
         sp.edit().putInt("n_seen", sp.getInt("n_seen", 0) + 1).putString("n_last", "$pkg: $reason").apply()
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
-        if (sbn.packageName == packageName) return
         val sp = getSharedPreferences("chime", MODE_PRIVATE)
-        val pkg = sbn.packageName
-        val hook = sp.getString("hook", "") ?: ""
-        if (!hook.startsWith("https://")) { note(sp, pkg, "ignored, no dashboard set up"); return }
-        val e = sbn.notification.extras
-        val text = listOfNotNull(e.getCharSequence(Notification.EXTRA_TITLE), e.getCharSequence(Notification.EXTRA_TEXT), e.getCharSequence(Notification.EXTRA_BIG_TEXT))
-            .joinToString(" ").trim()
-        val ic = RegexOption.IGNORE_CASE
-        if (!Regex("(₹|rs\\.?|inr)\\s*[\\d,]+", ic).containsMatchIn(text)) { note(sp, pkg, "ignored, no amount"); return }
-        if (Regex("debited|paid to|sent to|you paid|withdrawn|failed|declined|requested|refund", ic).containsMatchIn(text)) { note(sp, pkg, "ignored, looks like money going out"); return }
-        val credit = Regex("credited|received|deposited|paid you|sent you|added to (your )?(wallet|account|balance|card)|money in", ic)
-        if (!credit.containsMatchIn(text)) { note(sp, pkg, "ignored, no payment word"); return }
-        val mine = (sp.getString("acct", "") ?: "").split(",").map { it.trim() }.filter { it.isNotEmpty() }
-        val seen = acct4(text)
-        if (mine.isNotEmpty() && seen != null && mine.none { it.endsWith(seen) || seen.endsWith(it) }) { note(sp, pkg, "ignored, other account"); return }
-        // The server looks for the word "credited" or "received", so add one if the app used different words.
-        val msg = if (Regex("credited|received", ic).containsMatchIn(text)) text else "$text received"
-        val extras = PersistableBundle().apply { putString("m", msg); putString("s", "notification") }
-        val jb = JobInfo.Builder((System.nanoTime() % 100000).toInt(), ComponentName(this, PostJob::class.java))
-            .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-            .setBackoffCriteria(30000, JobInfo.BACKOFF_POLICY_LINEAR)
-            .setExtras(extras)
-        // Expedited jobs run right away instead of waiting for the phone's battery saver.
-        if (Build.VERSION.SDK_INT >= 30) jb.setExpedited(true)
-        val job = jb.build()
-        (getSystemService(Context.JOB_SCHEDULER_SERVICE) as JobScheduler).schedule(job)
-        note(sp, pkg, "sent to Chime")
+        try {
+            if (sbn.packageName == packageName) return
+            val pkg = sbn.packageName
+            val hook = sp.getString("hook", "") ?: ""
+            if (!hook.startsWith("https://")) { note(sp, pkg, "ignored, no dashboard set up"); return }
+            val e = sbn.notification.extras
+            val text = listOfNotNull(e.getCharSequence(Notification.EXTRA_TITLE), e.getCharSequence(Notification.EXTRA_TEXT), e.getCharSequence(Notification.EXTRA_BIG_TEXT))
+                .joinToString(" ").trim()
+            val ic = RegexOption.IGNORE_CASE
+            if (!Regex("(₹|rs\\.?|inr)\\s*[\\d,]+", ic).containsMatchIn(text)) { note(sp, pkg, "ignored, no amount"); return }
+            if (Regex("debited|paid to|sent to|you paid|withdrawn|failed|declined|requested|refund", ic).containsMatchIn(text)) { note(sp, pkg, "ignored, looks like money going out"); return }
+            val credit = Regex("credited|received|deposited|paid you|sent you|added to (your )?(wallet|account|balance|card)|money in", ic)
+            if (!credit.containsMatchIn(text)) { note(sp, pkg, "ignored, no payment word"); return }
+            val mine = (sp.getString("acct", "") ?: "").split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            val seen = acct4(text)
+            if (mine.isNotEmpty() && seen != null && mine.none { it.endsWith(seen) || seen.endsWith(it) }) { note(sp, pkg, "ignored, other account"); return }
+            // The server looks for the word credited or received, so add one if the app used different words.
+            val msg = if (Regex("credited|received", ic).containsMatchIn(text)) text else "$text received"
+            scheduleSend(this, PersistableBundle().apply { putString("m", msg); putString("s", "notification") })
+            note(sp, pkg, "sent to Chime")
+        } catch (e: Throwable) { fail(sp, e) }
     }
 }
 
 class PostJob : JobService() {
     override fun onStartJob(p: JobParameters): Boolean {
-        val hook = getSharedPreferences("chime", MODE_PRIVATE).getString("hook", "") ?: ""
-        val msg = p.extras.getString("m") ?: ""
-        val src = p.extras.getString("s") ?: "sms"
-        Thread {
-            val (code, body) = postToChime(hook, msg, src)
-            // A payment app's own notification already told you, so only SMS payments get a Chime notification.
-            if (code in 200..299 && src == "sms") {
+        val sp = getSharedPreferences("chime", MODE_PRIVATE)
+        return try {
+            val hook = sp.getString("hook", "") ?: ""
+            val msg = p.extras.getString("m") ?: ""
+            val src = p.extras.getString("s") ?: "sms"
+            Thread {
+                var retry = false
                 try {
-                    val j = JSONObject(body)
-                    if (j.optBoolean("ok")) notifyPayment(this, "Payment received", "₹" + j.optDouble("amt").toLong() + " from " + j.optString("name"))
-                } catch (e: Exception) { }
-            }
-            // Retry later only if the network failed or the server had a problem.
-            jobFinished(p, code == -1 || code >= 500)
-        }.start()
-        return true
+                    val (code, body) = postToChime(hook, msg, src)
+                    // A payment app's own notification already told you, so only SMS payments get a Chime notification.
+                    if (code in 200..299 && src == "sms") {
+                        try {
+                            val j = JSONObject(body)
+                            if (j.optBoolean("ok")) notifyPayment(this, "Payment received", "₹" + j.optDouble("amt").toLong() + " from " + j.optString("name"))
+                        } catch (e: Throwable) { fail(sp, e) }
+                    }
+                    // Retry later only if the network failed or the server had a problem.
+                    retry = code == -1 || code >= 500
+                } catch (e: Throwable) { fail(sp, e) }
+                jobFinished(p, retry)
+            }.start()
+            true
+        } catch (e: Throwable) { fail(sp, e); false }
     }
     override fun onStopJob(p: JobParameters): Boolean = true
 }
@@ -193,7 +208,8 @@ class MainActivity : Activity() {
         val sn = sp.getInt("s_seen", 0)
         status.text = (if (smsOk) "SMS access is on. Chime forwards credit alerts only."
         else "SMS access is off. Chime can't see your payments until you allow it.") +
-            "\nMessages seen so far: $sn" + (if (sn > 0) "\nLast one: " + (sp.getString("s_last", "") ?: "") else "\nNothing yet. If this stays at 0 after you get an SMS, Android isn't passing messages to Chime.")
+            "\nMessages seen so far: $sn" + (if (sn > 0) "\nLast one: " + (sp.getString("s_last", "") ?: "") else "\nNothing yet. If this stays at 0 after you get an SMS, Android isn't passing messages to Chime.") +
+            (if ((sp.getString("err", "") ?: "").isNotEmpty()) "\nLast error: " + sp.getString("err", "") else "")
         permBtn.visibility = if (smsOk) View.GONE else View.VISIBLE
         val on = (Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: "").contains(packageName)
         val seenN = sp.getInt("n_seen", 0)

@@ -1,5 +1,4 @@
 package app.chime.alerts
-
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
@@ -100,7 +99,15 @@ fun scheduleSend(ctx: Context, extras: PersistableBundle) {
         if (fast && Build.VERSION.SDK_INT >= 30) b.setExpedited(true)
         return b.build()
     }
-    try { sched.schedule(build(true)) } catch (e: Throwable) { sched.schedule(build(false)) }
+    try { sched.schedule(build(true)) } catch (e: Throwable) {
+        try { sched.schedule(build(false)) } catch (e2: Throwable) {
+            // Last resort: send it directly in the background.
+            val sp = ctx.getSharedPreferences("chime", Context.MODE_PRIVATE)
+            fail(sp, e2)
+            val hook = sp.getString("hook", "") ?: ""
+            Thread { postToChime(hook, extras.getString("m") ?: "", extras.getString("s") ?: "sms") }.start()
+        }
+    }
 }
 
 class SmsReceiver : BroadcastReceiver() {
